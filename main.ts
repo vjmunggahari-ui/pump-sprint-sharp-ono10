@@ -16,8 +16,10 @@
 //
 // Exit thesis: exits are sharper than entries. Take profit at 2.3x entry,
 // cut at 0.66x entry, trail out when price falls to 0.62x of a peak that
-// reached at least 1.5x entry, and force-exit anything held over 2700
-// slots so capital never sits in a stale curve. Sells always go before
+// reached at least 1.5x entry, force-exit anything held over 2700
+// slots, and sell all if the mint sees no trade for 900 slots while held
+// (a dead coin whose marks never move cannot trip a price exit), so
+// capital never sits in a stale curve. Sells always go before
 // buys when the per-batch order cap binds. Each mint is bought at most
 // once in the run: no averaging down, no re-entry after an exit.
 
@@ -47,6 +49,7 @@ const STOP_LOSS = 0.66;
 const TRAIL_FRACTION = 0.62; // price / peak
 const TRAIL_ARM = 1.5; // peak / entry price needed to arm the trail
 const MAX_HOLD_SLOTS = 2700;
+const DEAD_COIN_SLOTS = 900; // no trade on a held mint for this long -> exit
 const SELL_SLIPPAGE_BPS = 3500;
 
 // Distinct-buyer sets are capped: past this many the exact count no longer
@@ -70,6 +73,7 @@ interface Track {
   entrySlot: number; // -1 when not held
   entryPrice: number; // lamports per raw token unit, 0 when not held
   peak: number; // highest price seen since entry
+  lastTradeSlot: number; // slot of latest TradeEvent, -1 when not held
 }
 
 const tracks = new Map<string, Track>();
@@ -118,6 +122,7 @@ function trackFor(mint: string, slot: number, price: number): Track {
       entrySlot: -1,
       entryPrice: 0,
       peak: 0,
+      lastTradeSlot: -1,
     };
     tracks.set(mint, tr);
     creationQueue.push(mint);
@@ -174,12 +179,14 @@ await runBot({
           tr.entryPrice = cost / tokens;
         }
         tr.entrySlot = fill.slot;
+        if (tr.lastTradeSlot < fill.slot) tr.lastTradeSlot = fill.slot;
         if (tr.peak < tr.lastPrice) tr.peak = tr.lastPrice;
         if (tr.peak <= 0) tr.peak = tr.entryPrice;
       } else {
         tr.entrySlot = -1;
         tr.entryPrice = 0;
         tr.peak = 0;
+        tr.lastTradeSlot = -1;
       }
     }
 
@@ -204,6 +211,7 @@ await runBot({
       } else if (event.event === 'TradeEvent') {
         const price = priceOf(event.virtual_quote_reserves, event.virtual_token_reserves);
         const tr = trackFor(event.mint, event.slot, price);
+        if (event.slot > tr.lastTradeSlot) tr.lastTradeSlot = event.slot;
         tr.trades++;
         if (event.is_buy) {
           tr.buys++;
@@ -239,6 +247,7 @@ await runBot({
         tr.entryPrice =
           tokens > 0 && cost > 0 && Number.isFinite(cost / tokens) ? cost / tokens : tr.lastPrice;
         tr.entrySlot = slot;
+        if (tr.lastTradeSlot < slot) tr.lastTradeSlot = slot;
         tr.peak = Math.max(tr.lastPrice, tr.entryPrice);
       }
     }
@@ -256,6 +265,8 @@ await runBot({
       const entry = tr.entryPrice;
       let exit = false;
       if (tr.entrySlot >= 0 && slot - tr.entrySlot > MAX_HOLD_SLOTS) exit = true;
+      if (!exit && tr.entrySlot >= 0 && tr.lastTradeSlot >= 0 &&
+          slot - tr.lastTradeSlot >= DEAD_COIN_SLOTS) exit = true; // dead coin
       if (!exit && price > 0 && entry > 0) {
         if (price >= TAKE_PROFIT * entry) exit = true;
         else if (price <= STOP_LOSS * entry) exit = true;
